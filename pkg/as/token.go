@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -106,6 +107,12 @@ func (a *AS) tokenAuthCode(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "pkce verification failed")
 		return
 	}
+	// Resolve claims before any refresh-token write so a hook failure
+	// leaves no orphaned session. The code itself is already consumed.
+	extra, ok := a.resolveClaims(w, r.Context(), authCode.UserID, authCode.ClientID, authCode.Resource)
+	if !ok {
+		return
+	}
 	refreshPlain, err := randomID(32)
 	if err != nil {
 		a.cfg.Logger.Error("token: refresh gen failed", "err", err, "client_id", clientID)
@@ -120,7 +127,7 @@ func (a *AS) tokenAuthCode(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "refresh save failed")
 		return
 	}
-	a.mintAndWrite(w, r, authCode.UserID, authCode.ClientID, authCode.Resource, authCode.Scope, refreshPlain, authCode.Nonce)
+	a.mintAndWrite(w, r, authCode.UserID, authCode.ClientID, authCode.Resource, authCode.Scope, refreshPlain, authCode.Nonce, extra)
 }
 
 // tokenRefresh handles the refresh_token grant with rotation + reuse
@@ -139,7 +146,8 @@ func (a *AS) tokenAuthCode(w http.ResponseWriter, r *http.Request) {
 // Resulting order:
 //  1. Get the stored token (rejects family-revoked etc).
 //  2. Reuse check: rt.ReplacedBy != "" -> revoke family + 400.
-//  3. Generate new plaintext + hash.
+//  3. Resolve additional claims (a hook error aborts with 500, no state
+//     changed), then generate new plaintext + hash.
 //  4. Save the new refresh token (inheriting FamilyID). On failure
 //     return 500 — the old token is still valid and the user can retry.
 //  5. MarkUsed(oldHash, newHash) — atomic check-and-set. On
@@ -188,6 +196,12 @@ func (a *AS) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource mismatch")
 		return
 	}
+	// Resolve claims before saving the new token or MarkUsed so a hook
+	// failure leaves the presented refresh token valid for a retry.
+	extra, ok := a.resolveClaims(w, r.Context(), rt.UserID, rt.ClientID, resource)
+	if !ok {
+		return
+	}
 	refreshPlain, err := randomID(32)
 	if err != nil {
 		a.cfg.Logger.Error("token: refresh gen failed", "err", err, "client_id", clientID)
@@ -225,7 +239,7 @@ func (a *AS) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	// Refresh grant: no client nonce is threaded (the stored refresh token
 	// carries none), so the rotated id_token omits the nonce claim.
-	a.mintAndWrite(w, r, rt.UserID, rt.ClientID, resource, rt.Scope, refreshPlain, "")
+	a.mintAndWrite(w, r, rt.UserID, rt.ClientID, resource, rt.Scope, refreshPlain, "", extra)
 }
 
 // saveRefreshToken persists a freshly generated refresh-token plaintext
@@ -252,8 +266,8 @@ func (a *AS) saveRefreshToken(ctx context.Context, plain, familyID, clientID, us
 // caller — this function only signs JWTs and writes the body, never
 // saves refresh tokens. Splitting save-then-mint is what guarantees the
 // S1 invariant (no marked-used-but-not-saved window).
-func (a *AS) mintAndWrite(w http.ResponseWriter, r *http.Request, userID, clientID, resource, scope, refreshPlain, nonce string) {
-	at, idTokenStr, err := a.mintTokens(r.Context(), userID, clientID, resource, scope, nonce)
+func (a *AS) mintAndWrite(w http.ResponseWriter, r *http.Request, userID, clientID, resource, scope, refreshPlain, nonce string, extra map[string]any) {
+	at, idTokenStr, err := a.mintTokens(r.Context(), userID, clientID, resource, scope, nonce, extra)
 	if err != nil {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
@@ -273,7 +287,7 @@ func (a *AS) mintAndWrite(w http.ResponseWriter, r *http.Request, userID, client
 // id_token. It does NOT touch the refresh-token store. Returns short
 // error sentinels that the caller maps to OAuth 500 bodies; all log
 // emission for these failures happens here.
-func (a *AS) mintTokens(ctx context.Context, userID, clientID, resource, scope, nonce string) (accessToken, idTokenStr string, err error) {
+func (a *AS) mintTokens(ctx context.Context, userID, clientID, resource, scope, nonce string, additional map[string]any) (accessToken, idTokenStr string, err error) {
 	priv, kid, err := a.cfg.KeyManager.Signer(ctx)
 	if err != nil {
 		a.cfg.Logger.Error("token: signer unavailable", "err", err, "client_id", clientID)
@@ -281,8 +295,8 @@ func (a *AS) mintTokens(ctx context.Context, userID, clientID, resource, scope, 
 	}
 	now := time.Now()
 	exp := now.Add(a.cfg.AccessTokenTTL)
-	extra := map[string]any{}
-	for k, v := range a.safeAdditionalClaims(ctx, userID, clientID, resource) {
+	extra := make(map[string]any, len(additional))
+	for k, v := range additional {
 		extra[k] = v
 	}
 	claims := jwt.Claims{
@@ -345,25 +359,45 @@ var (
 	errIDTokenSignFailed = errors.New("id_token sign failed")
 )
 
-// safeAdditionalClaims invokes the configured AdditionalClaims hook and
-// recovers from panics so a misbehaving claim provider cannot crash the
-// token endpoint. Returns nil on panic or when no hook is configured.
-// Logs at ERROR level on recovery so the broken hook is visible to operators.
-// Prefers AdditionalClaimsCtx when both variants are set.
-func (a *AS) safeAdditionalClaims(ctx context.Context, userID, clientID, resource string) (m map[string]any) {
+// resolveClaims runs the additional-claims hook. On error it logs at ERROR
+// and writes a generic 500 server_error; the caller must return when ok is
+// false.
+func (a *AS) resolveClaims(w http.ResponseWriter, ctx context.Context, userID, clientID, resource string) (map[string]any, bool) {
+	m, err := a.safeAdditionalClaims(ctx, userID, clientID, resource)
+	if err != nil {
+		a.cfg.Logger.Error("token: AdditionalClaims hook failed", "err", err, "client_id", clientID)
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "unable to build token claims")
+		return nil, false
+	}
+	return m, true
+}
+
+// safeAdditionalClaims invokes the configured claims hook. Preference order:
+// AdditionalClaimsErrCtx, AdditionalClaimsCtx, AdditionalClaims. An error or
+// panic from AdditionalClaimsErrCtx is returned as an error (the token must
+// not be issued). A panic in the older hooks is recovered to nil claims, as
+// before. Panics are logged at ERROR.
+func (a *AS) safeAdditionalClaims(ctx context.Context, userID, clientID, resource string) (m map[string]any, err error) {
+	strict := a.cfg.AdditionalClaimsErrCtx != nil
 	defer func() {
 		if rec := recover(); rec != nil {
 			a.cfg.Logger.Error("token: AdditionalClaims hook panicked", "recover", rec, "client_id", clientID)
 			m = nil
+			if strict {
+				err = fmt.Errorf("AdditionalClaimsErrCtx panicked: %v", rec)
+			}
 		}
 	}()
+	if strict {
+		return a.cfg.AdditionalClaimsErrCtx(ctx, userID, clientID, resource)
+	}
 	if a.cfg.AdditionalClaimsCtx != nil {
-		return a.cfg.AdditionalClaimsCtx(ctx, userID, clientID, resource)
+		return a.cfg.AdditionalClaimsCtx(ctx, userID, clientID, resource), nil
 	}
 	if a.cfg.AdditionalClaims == nil {
-		return nil
+		return nil, nil
 	}
-	return a.cfg.AdditionalClaims(userID, clientID, resource)
+	return a.cfg.AdditionalClaims(userID, clientID, resource), nil
 }
 
 // safeIDTokenClaims invokes the configured IDTokenClaims hook and recovers
