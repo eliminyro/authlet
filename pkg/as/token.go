@@ -113,21 +113,24 @@ func (a *AS) tokenAuthCode(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Sign first so a signer or id_token failure leaves no refresh token saved.
+	at, idTok, err := a.mintTokens(r.Context(), authCode.UserID, authCode.ClientID, authCode.Resource, authCode.Scope, authCode.Nonce, extra)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", err.Error())
+		return
+	}
 	refreshPlain, err := randomID(32)
 	if err != nil {
 		a.cfg.Logger.Error("token: refresh gen failed", "err", err, "client_id", clientID)
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "refresh gen failed")
 		return
 	}
-	// New code grant: save the refresh token before signing so any
-	// storage failure aborts cleanly without leaking a partially-issued
-	// session.
 	if err := a.saveRefreshToken(r.Context(), refreshPlain, "", authCode.ClientID, authCode.UserID, authCode.Resource, authCode.Scope); err != nil {
 		a.cfg.Logger.Error("token: refresh save failed", "err", err, "client_id", clientID)
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "refresh save failed")
 		return
 	}
-	a.mintAndWrite(w, r, authCode.UserID, authCode.ClientID, authCode.Resource, authCode.Scope, refreshPlain, authCode.Nonce, extra)
+	a.writeTokens(w, r, authCode.ClientID, authCode.Scope, at, idTok, refreshPlain)
 }
 
 // tokenRefresh handles the refresh_token grant with rotation + reuse
@@ -146,14 +149,15 @@ func (a *AS) tokenAuthCode(w http.ResponseWriter, r *http.Request) {
 // Resulting order:
 //  1. Get the stored token (rejects family-revoked etc).
 //  2. Reuse check: rt.ReplacedBy != "" -> revoke family + 400.
-//  3. Resolve additional claims (a hook error aborts with 500, no state
-//     changed), then generate new plaintext + hash.
+//  3. Resolve additional claims and sign the access (+ id) token; any
+//     failure aborts with 500 and no state changed. Then generate the new
+//     refresh plaintext + hash.
 //  4. Save the new refresh token (inheriting FamilyID). On failure
 //     return 500 — the old token is still valid and the user can retry.
 //  5. MarkUsed(oldHash, newHash) — atomic check-and-set. On
 //     ErrAlreadyConsumed we lost the race; revoke the family. The new
 //     token row is now orphaned but family revocation invalidates it.
-//  6. Mint access (+ optional id) token, write the response.
+//  6. Write the response.
 func (a *AS) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 	refresh := r.Form.Get("refresh_token")
 	clientID := r.Form.Get("client_id")
@@ -202,6 +206,13 @@ func (a *AS) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Sign before any rotation so a signer or id_token failure leaves the
+	// presented refresh token valid. No nonce: the stored token carries none.
+	at, idTok, err := a.mintTokens(r.Context(), rt.UserID, rt.ClientID, resource, rt.Scope, "", extra)
+	if err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", err.Error())
+		return
+	}
 	refreshPlain, err := randomID(32)
 	if err != nil {
 		a.cfg.Logger.Error("token: refresh gen failed", "err", err, "client_id", clientID)
@@ -237,9 +248,7 @@ func (a *AS) tokenRefresh(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh reused")
 		return
 	}
-	// Refresh grant: no client nonce is threaded (the stored refresh token
-	// carries none), so the rotated id_token omits the nonce claim.
-	a.mintAndWrite(w, r, rt.UserID, rt.ClientID, resource, rt.Scope, refreshPlain, "", extra)
+	a.writeTokens(w, r, rt.ClientID, rt.Scope, at, idTok, refreshPlain)
 }
 
 // saveRefreshToken persists a freshly generated refresh-token plaintext
@@ -261,24 +270,16 @@ func (a *AS) saveRefreshToken(ctx context.Context, plain, familyID, clientID, us
 	})
 }
 
-// mintAndWrite signs a fresh access (+ optional id) token and writes the
-// HTTP response. The refresh token has already been persisted by the
-// caller — this function only signs JWTs and writes the body, never
-// saves refresh tokens. Splitting save-then-mint is what guarantees the
-// S1 invariant (no marked-used-but-not-saved window).
-func (a *AS) mintAndWrite(w http.ResponseWriter, r *http.Request, userID, clientID, resource, scope, refreshPlain, nonce string, extra map[string]any) {
-	at, idTokenStr, err := a.mintTokens(r.Context(), userID, clientID, resource, scope, nonce, extra)
-	if err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", err.Error())
-		return
-	}
+// writeTokens writes the token response for tokens already signed and a
+// refresh token already persisted by the caller.
+func (a *AS) writeTokens(w http.ResponseWriter, r *http.Request, clientID, scope, at, idTok, refreshPlain string) {
 	_ = a.cfg.Storage.Clients().Touch(r.Context(), clientID)
 	writeJSON(w, http.StatusOK, tokenResponse{
 		AccessToken:  at,
 		TokenType:    "Bearer",
 		ExpiresIn:    int(a.cfg.AccessTokenTTL.Seconds()),
 		RefreshToken: refreshPlain,
-		IDToken:      idTokenStr,
+		IDToken:      idTok,
 		Scope:        scope,
 	})
 }

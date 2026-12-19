@@ -9,6 +9,10 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/eliminyro/authlet/pkg/jwt"
+	"github.com/eliminyro/authlet/pkg/storage"
+	"github.com/eliminyro/authlet/pkg/storage/memstore"
 )
 
 // ctxKey is a private type used to thread a sentinel into request contexts
@@ -245,5 +249,46 @@ func TestAdditionalClaimsErrCtx_PreferredOverOtherHooks(t *testing.T) {
 	runTokenExchange(t, a, nil, "")
 	if !errCalled || ctxCalled || plainCalled {
 		t.Fatalf("err=%v ctx=%v plain=%v; want only the err hook", errCalled, ctxCalled, plainCalled)
+	}
+}
+
+// flakySigningKeys fails GetSigner while fail is set, so token signing errors.
+type flakySigningKeys struct {
+	storage.SigningKeyStore
+	fail *bool
+}
+
+func (f flakySigningKeys) GetSigner(ctx context.Context) (storage.SigningKey, error) {
+	if *f.fail {
+		return storage.SigningKey{}, errors.New("signer down")
+	}
+	return f.SigningKeyStore.GetSigner(ctx)
+}
+
+// Catches: signing after the refresh token is rotated, which burns the
+// presented refresh token when signing fails.
+func TestRefresh_SignFailureKeepsRefreshToken(t *testing.T) {
+	a := newTestAS(t)
+	cid := registerTestClient(t, a, "https://claude/cb")
+	plain := seedRefresh(t, a, cid, "https://rs/api")
+	fail := false
+	mgr := jwt.NewManager(flakySigningKeys{memstore.New().SigningKeys(), &fail}, make([]byte, 32))
+	if err := mgr.Bootstrap(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.KeyManager = mgr
+	fail = true
+
+	w := httptest.NewRecorder()
+	a.Handler().ServeHTTP(w, refreshRequest(plain, cid))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500 while signing fails, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	fail = false
+	w = httptest.NewRecorder()
+	a.Handler().ServeHTTP(w, refreshRequest(plain, cid))
+	if w.Code != http.StatusOK {
+		t.Fatalf("original refresh token must still work once signing recovers; got %d body=%s", w.Code, w.Body.String())
 	}
 }
