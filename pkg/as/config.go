@@ -70,6 +70,12 @@ type Config struct {
 	// inside the hook is bound by request-scoped deadlines and cancellation.
 	AdditionalClaimsCtx func(ctx context.Context, userID, clientID, resource string) map[string]any
 
+	// AdditionalClaimsErrCtx is like AdditionalClaimsCtx but can refuse: a
+	// returned error (or panic) makes /token answer 500 server_error and issue
+	// no token. A refresh token stays valid; an authorization code is spent.
+	// Preferred over the other two.
+	AdditionalClaimsErrCtx func(ctx context.Context, userID, clientID, resource string) (map[string]any, error)
+
 	// IDTokenClaims is called when the AS needs to mint an ID token (i.e.
 	// when the original auth request scope contained "openid"). It returns
 	// the standard OIDC ID token claims for the given user. If nil, the ID

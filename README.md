@@ -54,6 +54,15 @@ server, _ := as.New(as.Config{
 
 Full embed examples for chi and stdlib mux: see [examples/](examples/).
 
+## Custom token claims
+
+`Config` has three hooks that add claims to access tokens. When several are set, `AdditionalClaimsErrCtx` wins over `AdditionalClaimsCtx`, which wins over `AdditionalClaims`.
+
+- `AdditionalClaimsErrCtx(ctx, userID, clientID, resource) (map[string]any, error)`: can refuse. On an error or panic `/token` answers `500 server_error`, issues no token and leaves the presented refresh token valid, so the client can retry. An authorization code is spent, so that client restarts authorization.
+- `AdditionalClaimsCtx` and `AdditionalClaims` cannot fail: a panic is logged and the token is issued without the extra claims.
+
+Use `AdditionalClaimsErrCtx` when a token without the claims would be wrong.
+
 ## Development
 
 - Run all tests: `go test ./...`
