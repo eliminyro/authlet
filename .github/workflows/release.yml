@@ -1,0 +1,31 @@
+# Release workflow from the ci-tool reference template. It checks out with a
+# deploy key that is a bypass actor in the ruleset, so the changelog commit can
+# be pushed to master. Publishing belongs in a repo-owned workflow
+# triggered by the v* tag. The ruleset lets every deploy key bypass: the repo must
+# have exactly one write deploy key, the release key. The key stays persisted
+# because `ci release` pushes with it; it is the only step in this job that pushes.
+name: release
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci release

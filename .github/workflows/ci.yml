@@ -1,0 +1,86 @@
+# Pull request checks from the ci-tool reference template. Every job runs on
+# every pull request and skips inside its `ci check go` step, so the required
+# `Checks` job always reports. Do not add paths-ignore or job-level conditions.
+name: ci
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+  packages: read
+  pull-requests: read
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go fmt
+
+  lint:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go lint
+
+  unit:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go test
+
+  integration:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go test --integration
+
+  vuln:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/eliminyro/ci-tool:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6.1.0
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: ci check go vuln
+
+  # The single check the ruleset requires. List every other job in needs.
+  Checks:
+    if: always()
+    needs: [fmt, lint, unit, integration, vuln]
+    runs-on: ubuntu-latest
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
